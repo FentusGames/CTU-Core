@@ -61,6 +61,11 @@ public class ClientConnectionHandler<T> extends Connection<T> {
 	}
 
 	@Override
+	protected boolean acceptsStreamFrames() {
+		return true;
+	}
+
+	@Override
 	protected void channelRead0(ChannelHandlerContext ctx, ByteBuf byteBuf) throws Exception {
 		if (isInactive()) {
 			return;

@@ -13,6 +13,7 @@ import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.zip.DataFormatException;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
 
@@ -90,6 +91,10 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 
 		int id = (index[0] & 0xFF);
 
+		if (id == STREAM_FRAME_ID) {
+			return acceptsStreamFrames() ? streamFrameToPacket(bytes) : null;
+		}
+
 		if (id < 0 || id > clazzesIntegerClazz.size()) {
 			Log.debug("Index out of range.");
 			return null;
@@ -109,6 +114,51 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 		}
 
 		return packet;
+	}
+
+	/** A frame from {@link #sendTCPStreamed}: inflated in the stream's order, its packet's id first inside. */
+	private Packet streamFrameToPacket(byte[] bytes) {
+		if (streamInflater == null) {
+			streamInflater = new Inflater(true);
+		}
+		try {
+			byte[] input = Arrays.copyOfRange(bytes, 3, bytes.length + SYNC_TAIL.length);
+			System.arraycopy(SYNC_TAIL, 0, input, bytes.length - 3, SYNC_TAIL.length);
+			streamInflater.setInput(input);
+			ByteArrayOutputStream plain = new ByteArrayOutputStream(bytes.length * 3 + 64);
+			byte[] tmp = CHUNK.get();
+			int size;
+			while ((size = streamInflater.inflate(tmp)) > 0) {
+				plain.write(tmp, 0, size);
+				if (plain.size() > MAX_DECOMPRESSED_SIZE) {
+					throw new IOException("Streamed packet exceeds " + MAX_DECOMPRESSED_SIZE + " bytes - refusing.");
+				}
+			}
+			byte[] out = plain.toByteArray();
+			Class<?> clazz = clazzesIntegerClazz.get(out[0] & 0xFF);
+			if (clazz == null) {
+				Log.debug("Streamed packet with an unknown id: " + (out[0] & 0xFF));
+				return null;
+			}
+			Packet packet = (Packet) clazz.getConstructor().newInstance();
+			packet.unmarshal(out, 1);
+			return packet;
+		} catch (final InstantiationException | IllegalAccessException | InvocationTargetException | NoSuchMethodException | SecurityException | BufferUnderflowException e) {
+			Log.error("Streamed packet instantiation/unmarshal error", e);
+		} catch (final DataFormatException | IOException e) {
+			// No frame after this one can be read, and pings still go, so no timeout would
+			// ever notice. Closing is what a client knows how to come back from.
+			Log.error("Packet stream broken: closing the connection", e);
+			if (ctx != null) ctx.close();
+		} catch (final InputMismatchException | ArrayIndexOutOfBoundsException | NegativeArraySizeException e) {
+			Log.error("Streamed packet parse error", e);
+		}
+		return null;
+	}
+
+	/** Whether this end reads {@link #STREAM_FRAME_ID} frames: only a client does, as only a server sends them. */
+	protected boolean acceptsStreamFrames() {
+		return false;
 	}
 
 	/**
@@ -299,12 +349,73 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 		}
 	}
 
+	/**
+	 * The frame id of a packet in this connection's one deflate stream, far past any
+	 * registered packet's. Inside it, once inflated, the packet's own id comes first.
+	 */
+	public static final int STREAM_FRAME_ID = 255;
+
+	/** What every SYNC_FLUSH ends with: left off the wire, and given back to the inflater. */
+	private static final byte[] SYNC_TAIL = { 0, 0, (byte) 0xFF, (byte) 0xFF };
+
+	private final Object streamLock = new Object();
+	/** The sending end's stream; about 256 KB of native memory, made at its first packet, ended as the connection goes inactive. */
+	private Deflater streamDeflater;
+	/** The reading end's; only the connection's own read thread touches it. */
+	private Inflater streamInflater;
+
+	/**
+	 * Sends the packet as {@link #sendTCPDeferred} does, but in one deflate stream for
+	 * the life of the connection rather than deflated alone, so each packet is compressed
+	 * against the ones before it: a tick's position batches repeat most of the last
+	 * tick's ids and high bytes, which a packet alone cannot see. About 13-15% less on the
+	 * line for no more CPU (2026-11-02, UploadOptionsProbe). For packets with no secrets
+	 * only: sizes in a window shared with a login token or a chat line could give the
+	 * token away, which is why this is not simply how {@link #sendTCP} works.
+	 */
+	public void sendTCPStreamed(Packet packet) {
+		if (isInactive()) {
+			return;
+		}
+		String packetName = packet.getClass().getSimpleName();
+		Integer key = clazzesStringInteger.get(packetName);
+		if (key == null) {
+			Log.debug("Cannot send unregistered packet: " + packetName);
+			return;
+		}
+		byte[] buf = MARSHAL.get();
+		if (buf == null || buf.length < marshalBufferSize + 1) {
+			buf = new byte[marshalBufferSize + 1];
+			MARSHAL.set(buf);
+		}
+		buf[0] = (byte) (int) key;
+		int plain = packet.marshal(buf, 1);
+		// The stream's order is the wire's, so both happen under the lock: a jump can hand a
+		// connection between tick workers, and for a moment two may send to it.
+		synchronized (streamLock) {
+			if (isInactive()) {
+				return;
+			}
+			if (streamDeflater == null) {
+				streamDeflater = new Deflater(Deflater.BEST_SPEED, true);
+			}
+			streamDeflater.setInput(buf, 0, plain);
+			ByteArrayOutputStream out = new ByteArrayOutputStream(plain / 2 + 64);
+			byte[] tmp = CHUNK.get();
+			int size;
+			do {
+				size = streamDeflater.deflate(tmp, 0, tmp.length, Deflater.SYNC_FLUSH);
+				out.write(tmp, 0, size);
+			} while (size == tmp.length);
+			byte[] data = Arrays.copyOf(out.toByteArray(), out.size() - SYNC_TAIL.length);
+			writeFrame(STREAM_FRAME_ID, data, packetName, true);
+		}
+	}
+
 	private void send(Packet packet, boolean deferred) {
 		if (isInactive()) {
 			return;
 		}
-
-		byte[] header = new byte[3];
 
 		Integer key = clazzesStringInteger.get(packet.getClass().getSimpleName());
 
@@ -313,14 +424,21 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 			return;
 		}
 
-		System.arraycopy(new byte[] { (byte) (int) key }, 0, header, 2, 1);
-
 		byte[] data = packetToBytes(compression, packet);
 
 		if (data == null) {
 			Log.debug("Failed to serialize packet: " + packet.getClass().getSimpleName());
 			return;
 		}
+
+		writeFrame(key, data, packet.getClass().getSimpleName(), deferred);
+	}
+
+	/** One frame on the wire: two bytes of length, one of id, then the compressed bytes. */
+	private void writeFrame(int key, byte[] data, String packetName, boolean deferred) {
+		byte[] header = new byte[3];
+
+		System.arraycopy(new byte[] { (byte) key }, 0, header, 2, 1);
 
 		System.arraycopy(new byte[] { (byte) (data.length >>> 8), (byte) data.length }, 0, header, 0, 2);
 
@@ -329,7 +447,6 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 		System.arraycopy(header, 0, bytes, 0, header.length);
 		System.arraycopy(data, 0, bytes, header.length, data.length);
 
-		String packetName = packet.getClass().getSimpleName();
 		int size = bytes.length;
 
 		// Track bandwidth per packet type
@@ -425,6 +542,16 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 
 	public void setInactive(boolean inactive) {
 		this.inactive = inactive;
+		if (inactive) {
+			// A reconnect's grace period, and then the old generation's next collection, would
+			// otherwise hold its native memory: the JDK frees it only with the object.
+			synchronized (streamLock) {
+				if (streamDeflater != null) {
+					streamDeflater.end();
+					streamDeflater = null;
+				}
+			}
+		}
 	}
 
 	public void remove(Server<T> server) {
