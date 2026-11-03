@@ -63,8 +63,12 @@ public class Server<T> implements Runnable {
 	/** Special shard ID for connections not yet assigned */
 	public static final int UNASSIGNED_SHARD = -1;
 
-	/** Max concurrent connections accepted from a single source IP, checked pre-TLS-handshake. */
-	private static final int MAX_CONNECTIONS_PER_IP = 10;
+	/**
+	 * Max concurrent connections accepted from a single source IP, checked pre-TLS-handshake.
+	 * The system property only exists for a load test's bots, which all come from one address.
+	 * It can raise the cap, never lower it, and no release may set it.
+	 */
+	private static final int MAX_CONNECTIONS_PER_IP = Math.max(10, Integer.getInteger("ctu.test.maxConnectionsPerIp", 10));
 
 	/** Max total concurrent connections accepted server-wide, checked pre-TLS-handshake. */
 	private static final int MAX_TOTAL_CONNECTIONS = 20_000;
