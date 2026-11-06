@@ -34,6 +34,15 @@ import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.SslHandler;
 import io.netty.handler.ssl.SslProvider;
+import io.netty.handler.ssl.util.SimpleTrustManagerFactory;
+import java.security.KeyStore;
+import java.security.MessageDigest;
+import java.security.cert.CertificateException;
+import java.security.cert.X509Certificate;
+import java.util.Base64;
+import javax.net.ssl.ManagerFactoryParameters;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
 import io.netty.handler.timeout.ReadTimeoutHandler;
 import io.netty.handler.timeout.WriteTimeoutHandler;
 import io.netty.util.concurrent.Future;
@@ -56,6 +65,18 @@ public class Client<T> implements Runnable {
 	private final int marshalBufferSize;
 
 	private SslContext sslCtx;
+
+	/**
+	 * Process-wide server-certificate pin (base64 SHA-256 of the server's DER
+	 * SubjectPublicKeyInfo). When set, every client built afterwards trusts only a
+	 * server presenting this public key, instead of a {@code server.crt} trust file
+	 * on disk, so a shipped build cannot be repointed at another server by swapping
+	 * that file. Null (the default) keeps the old file trust, for dev tools that
+	 * talk to a local server with its own certificate. Set once at startup via
+	 * {@link #setDefaultCertPin(String)} before the first connection.
+	 */
+	private static volatile String defaultCertPin = null;
+
 	private long ping = 0;
 	private String pingName = "";
 
@@ -101,16 +122,34 @@ public class Client<T> implements Runnable {
 
 		try {
 			// @formatter:off
-			this.sslCtx = SslContextBuilder
+			SslContextBuilder builder = SslContextBuilder
 					.forClient()
 					.sslProvider(SslProvider.JDK)
-					.protocols("TLSv1.3")
-					.trustManager(new File("server.crt"))
-					.build();
+					.protocols("TLSv1.3");
 			// @formatter:on
+			// Trust a baked public-key (SPKI) pin when one is set, so the shipped
+			// client cannot be repointed at another server by swapping a trust
+			// file. With no pin (dev tools against a local server) fall back to the
+			// server.crt file beside the process.
+			String pin = defaultCertPin;
+			if (pin != null && !pin.isEmpty()) {
+				builder.trustManager(new SpkiPinTrustManagerFactory(pin));
+			} else {
+				builder.trustManager(new File("server.crt"));
+			}
+			this.sslCtx = builder.build();
 		} catch (SSLException e) {
 			Log.error("SSL context initialization failed", e);
 		}
+	}
+
+	/**
+	 * Sets the process-wide server-certificate pin used by every {@link Client}
+	 * built afterwards (see {@link #defaultCertPin}). Call once at startup, before
+	 * the first connection; null or empty keeps the {@code server.crt}-file trust.
+	 */
+	public static void setDefaultCertPin(String spkiSha256Base64) {
+		defaultCertPin = spkiSha256Base64;
 	}
 
 	public void start() {
@@ -435,5 +474,63 @@ public class Client<T> implements Runnable {
 		}
 
 		return cause.getClass().getSimpleName() + ": " + msg;
+	}
+
+	/**
+	 * A Netty trust-manager factory that accepts a server only when the SHA-256 of
+	 * its leaf certificate's SubjectPublicKeyInfo (DER) matches a baked base64 pin.
+	 * The chain is otherwise not validated against any CA (the server certificate
+	 * is self-signed and pinned by key), but certificate validity dates are still
+	 * checked. Pinning the public key survives a certificate re-issue that keeps
+	 * the same key.
+	 */
+	private static final class SpkiPinTrustManagerFactory extends SimpleTrustManagerFactory {
+		private final X509TrustManager trustManager;
+
+		SpkiPinTrustManagerFactory(String pinBase64) {
+			this.trustManager = new X509TrustManager() {
+				@Override
+				public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+					throw new CertificateException("client certificates are not accepted");
+				}
+
+				@Override
+				public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+					if (chain == null || chain.length == 0) {
+						throw new CertificateException("no server certificate presented");
+					}
+					X509Certificate leaf = chain[0];
+					leaf.checkValidity();
+					String presented;
+					try {
+						MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
+						presented = Base64.getEncoder().encodeToString(sha256.digest(leaf.getPublicKey().getEncoded()));
+					} catch (Exception e) {
+						throw new CertificateException("could not compute the server public-key pin", e);
+					}
+					if (!pinBase64.equals(presented)) {
+						throw new CertificateException("server public-key pin mismatch");
+					}
+				}
+
+				@Override
+				public X509Certificate[] getAcceptedIssuers() {
+					return new X509Certificate[0];
+				}
+			};
+		}
+
+		@Override
+		protected void engineInit(KeyStore keyStore) {
+		}
+
+		@Override
+		protected void engineInit(ManagerFactoryParameters managerFactoryParameters) {
+		}
+
+		@Override
+		protected TrustManager[] engineGetTrustManagers() {
+			return new TrustManager[] { trustManager };
+		}
 	}
 }
