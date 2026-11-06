@@ -56,7 +56,10 @@ public class Log {
 			try {
 				Class<?> loggerFactoryClass = Class.forName("org.slf4j.LoggerFactory");
 				Method getLoggerMethod = loggerFactoryClass.getMethod("getLogger", String.class);
-				logger = getLoggerMethod.invoke(null, Log.class.getName());
+				// A literal name, not Log.class.getName(): the logback rule
+				// <logger name="ctu.core.logger.Log"> must keep matching even when the
+				// client is built with -H:AdvancedObfuscation, which renames the class.
+				logger = getLoggerMethod.invoke(null, "ctu.core.logger.Log");
 
 				traceMethod = logger.getClass().getMethod("trace", String.class);
 				debugMethod = logger.getClass().getMethod("debug", String.class);
