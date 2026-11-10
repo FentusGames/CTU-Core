@@ -6,6 +6,8 @@ import ctu.core.logger.Log;
 import ctu.core.packets.PacketPing;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.handler.timeout.ReadTimeoutException;
+import io.netty.handler.timeout.WriteTimeoutException;
 
 /**
  * @author     Fentus
@@ -120,9 +122,27 @@ public class ServerConnectionHandler<T> extends Connection<T> {
 		// Note: Connection is NOT removed here - cleanup listener handles removal after grace period
 		server.dispatchChannelExceptionCaught(this);
 
-		Log.debug("Connection error (id: " + getConnectionID() + ")");
+		Log.debug("Connection error (id: " + getConnectionID() + ", user " + getUserID() + "): " + describeCause(cause));
 
 		ctx.close();
+	}
+
+	/**
+	 * Why a connection died, for the "Connection error" line: Netty's read and
+	 * write timeouts carry no message, so they are named here.
+	 */
+	static String describeCause(Throwable cause) {
+		if (cause instanceof ReadTimeoutException) {
+			return "read timeout (nothing from the client)";
+		}
+		if (cause instanceof WriteTimeoutException) {
+			return "write timeout (the client is not taking data)";
+		}
+		if (cause == null) {
+			return "unknown";
+		}
+		String message = cause.getMessage();
+		return cause.getClass().getSimpleName() + (message == null ? "" : ": " + message);
 	}
 
 	@Override
