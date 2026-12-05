@@ -95,6 +95,9 @@ public class Client<T> implements Runnable {
 
 	private ScheduledFuture<?> pingTask;
 
+	/** Set by {@link #useSharedThreads}: the event loop group this client shares with others. Null: it makes its own. */
+	private EventLoopGroup sharedGroup;
+
 	protected boolean connected = false;
 
 	/**
@@ -152,6 +155,21 @@ public class Client<T> implements Runnable {
 		defaultCertPin = spkiSha256Base64;
 	}
 
+	/**
+	 * Runs this client on threads it shares with other clients instead of its own. A
+	 * process with hundreds of clients (the load test) otherwise holds a pool of 32 and
+	 * an event loop group per connection, a new pool on every reset, and those thousands
+	 * of threads waking together starve every other process on the machine. Call before
+	 * {@link #start}. The caller owns both and shuts them down: {@link #close} leaves
+	 * them running. A client that never calls this works as it always has.
+	 */
+	public void useSharedThreads(EventLoopGroup group, ScheduledExecutorService scheduler) {
+		// The pool made at construction has no thread until its first task.
+		executorService.shutdown();
+		this.sharedGroup = group;
+		this.executorService = scheduler;
+	}
+
 	public void start() {
 		start(null);
 	}
@@ -181,8 +199,10 @@ public class Client<T> implements Runnable {
 
 		close();
 
-		// Creating a thread pool with a cached pool of threads.
-		executorService = Executors.newScheduledThreadPool(32);
+		// Creating a thread pool with a cached pool of threads. A shared one stays as it is.
+		if (sharedGroup == null) {
+			executorService = Executors.newScheduledThreadPool(32);
+		}
 
 		// close() has closed the channel, or on its event loop started to: a sync()
 		// here would throw BlockingOperationException there while it is still open.
@@ -215,8 +235,9 @@ public class Client<T> implements Runnable {
 
 	@Override
 	public void run() {
-		// Create a new event loop group.
-		EventLoopGroup group = new MultiThreadIoEventLoopGroup(NioIoHandler.newFactory());
+		// Create a new event loop group, unless this client shares one that outlives it.
+		EventLoopGroup shared = sharedGroup;
+		EventLoopGroup group = shared != null ? shared : new MultiThreadIoEventLoopGroup(NioIoHandler.newFactory());
 
 		try {
 			// Create a new Bootstrap instance.
@@ -331,12 +352,18 @@ public class Client<T> implements Runnable {
 				}
 			});
 
-			try {
-				future.channel().closeFuture().sync();
-			} catch (InterruptedException e) {
+			// An own group waits here for the close and then goes with it. On shared threads
+			// this returns at once: waiting would hold a shared thread for the connection's life.
+			if (shared == null) {
+				try {
+					future.channel().closeFuture().sync();
+				} catch (InterruptedException e) {
+				}
 			}
 		} finally {
-			group.shutdownGracefully();
+			if (shared == null) {
+				group.shutdownGracefully();
+			}
 		}
 	}
 
@@ -387,7 +414,8 @@ public class Client<T> implements Runnable {
 	 * in on) the close is only started: waiting for it there, or for the task that
 	 * waits for it, would wait on the thread that has to do it. A client whose event
 	 * loop is already gone still throws RejectedExecutionException, after its ping
-	 * task and executor are stopped.
+	 * task and executor are stopped. On shared threads ({@link #useSharedThreads}) only
+	 * the channel and the ping task stop.
 	 */
 	public void close() {
 		connected = false;
@@ -414,10 +442,13 @@ public class Client<T> implements Runnable {
 				pingTask = null;
 			}
 
-			executorService.shutdown(); // initiate shutdown
+			// Shared threads belong to the caller of useSharedThreads, and run on.
+			if (sharedGroup == null) {
+				executorService.shutdown(); // initiate shutdown
+			}
 
 			// On the event loop run() can only end once this thread is free to finish the close.
-			if (!onEventLoop) {
+			if (!onEventLoop && sharedGroup == null) {
 				try {
 					// run() returns as soon as the closed channel wakes it
 					if (!executorService.awaitTermination(3, TimeUnit.SECONDS)) {
