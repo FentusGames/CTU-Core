@@ -83,30 +83,24 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 			return null;
 		}
 
-		final byte[] index = new byte[1];
-
-		for (int buf = 0; buf < index.length; ++buf) {
-			index[buf] = bytes[buf + 2];
-		}
-
-		int id = (index[0] & 0xFF);
-
-		if (id == STREAM_FRAME_ID) {
+		if ((bytes[2] & 0xFF) == STREAM_FRAME_ID) {
 			return acceptsStreamFrames() ? streamFrameToPacket(bytes) : null;
 		}
 
-		if (id < 0 || id > clazzesIntegerClazz.size()) {
-			Log.debug("Index out of range.");
-			return null;
-		}
+		final int id = readId(bytes, 2);
 
 		final Class<?> clazz = clazzesIntegerClazz.get(id);
+
+		if (clazz == null) {
+			Log.debug("Packet with an unknown id: " + id);
+			return null;
+		}
 
 		Packet packet = null;
 
 		try {
 			packet = (Packet) clazz.getConstructor().newInstance();
-			packet.unmarshal(compression.decompress(Arrays.copyOfRange(bytes, 3, bytes.length)), 0);
+			packet.unmarshal(compression.decompress(Arrays.copyOfRange(bytes, 2 + idBytes(id), bytes.length)), 0);
 		} catch (final InstantiationException | IllegalAccessException | InvocationTargetException | NoSuchMethodException | SecurityException | BufferUnderflowException e) {
 			Log.error("Packet instantiation/unmarshal error", e);
 		} catch (final InputMismatchException | IOException | ArrayIndexOutOfBoundsException | NegativeArraySizeException e) {
@@ -135,13 +129,14 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 				}
 			}
 			byte[] out = plain.toByteArray();
-			Class<?> clazz = clazzesIntegerClazz.get(out[0] & 0xFF);
+			int id = readId(out, 0);
+			Class<?> clazz = clazzesIntegerClazz.get(id);
 			if (clazz == null) {
-				Log.debug("Streamed packet with an unknown id: " + (out[0] & 0xFF));
+				Log.debug("Streamed packet with an unknown id: " + id);
 				return null;
 			}
 			Packet packet = (Packet) clazz.getConstructor().newInstance();
-			packet.unmarshal(out, 1);
+			packet.unmarshal(out, idBytes(id));
 			return packet;
 		} catch (final InstantiationException | IllegalAccessException | InvocationTargetException | NoSuchMethodException | SecurityException | BufferUnderflowException e) {
 			Log.error("Streamed packet instantiation/unmarshal error", e);
@@ -350,10 +345,63 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 	}
 
 	/**
-	 * The frame id of a packet in this connection's one deflate stream, far past any
-	 * registered packet's. Inside it, once inflated, the packet's own id comes first.
+	 * The frame id of a packet in this connection's one deflate stream, never a packet's
+	 * own. Inside it, once inflated, the packet's own id comes first.
 	 */
 	public static final int STREAM_FRAME_ID = 255;
+
+	/**
+	 * What opens a two-byte id, never a packet's own: the next byte is the packet's id
+	 * less {@link #FIRST_WIDE_ID}. Ids below this one go as one byte, as they always did.
+	 */
+	public static final int WIDE_ID = 254;
+
+	/** The first id that goes as two bytes. 254 and 255 are the frame's, never a packet's. */
+	public static final int FIRST_WIDE_ID = 256;
+
+	/** The packet types one connection can carry: ids 0 to 253, then 256 to 511. */
+	public static final int MAX_PACKETS = WIDE_ID + 256;
+
+	/**
+	 * Gives {@code clazz} the next free id in {@code clazzes}. Both ends register the same
+	 * classes in the same order, which is all that makes their ids agree. The 255th class
+	 * and later cost a byte more on every send, so the busy ones belong among the first 254.
+	 *
+	 * @throws IllegalStateException when all {@link #MAX_PACKETS} ids are taken
+	 */
+	public static void register(HashMap<Integer, Class<?>> clazzes, Class<?> clazz) {
+		int place = clazzes.size();
+		if (place >= MAX_PACKETS) {
+			throw new IllegalStateException("No packet id left for " + clazz.getName() + ": all " + MAX_PACKETS
+					+ " are taken. Register fewer classes (one that only rides inside another packet needs no id).");
+		}
+		clazzes.put(place < WIDE_ID ? place : place - WIDE_ID + FIRST_WIDE_ID, clazz);
+	}
+
+	/** How many bytes {@code id} takes on the wire. */
+	private static int idBytes(int id) {
+		return id < FIRST_WIDE_ID ? 1 : 2;
+	}
+
+	/** Writes {@code id} into {@code buf} from {@code at} on; {@link #idBytes} long. */
+	private static void writeId(int id, byte[] buf, int at) {
+		if (id >= FIRST_WIDE_ID) {
+			buf[at++] = (byte) WIDE_ID;
+		}
+		buf[at] = (byte) id;
+	}
+
+	/** The id in {@code buf} from {@code at} on, or -1 when it is cut short. */
+	private static int readId(byte[] buf, int at) {
+		if (at >= buf.length) {
+			return -1;
+		}
+		int first = buf[at] & 0xFF;
+		if (first != WIDE_ID) {
+			return first;
+		}
+		return at + 1 < buf.length ? FIRST_WIDE_ID + (buf[at + 1] & 0xFF) : -1;
+	}
 
 	/** What every SYNC_FLUSH ends with: left off the wire, and given back to the inflater. */
 	private static final byte[] SYNC_TAIL = { 0, 0, (byte) 0xFF, (byte) 0xFF };
@@ -383,13 +431,14 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 			Log.debug("Cannot send unregistered packet: " + packetName);
 			return;
 		}
+		int idBytes = idBytes(key);
 		byte[] buf = MARSHAL.get();
-		if (buf == null || buf.length < marshalBufferSize + 1) {
-			buf = new byte[marshalBufferSize + 1];
+		if (buf == null || buf.length < marshalBufferSize + idBytes) {
+			buf = new byte[marshalBufferSize + idBytes];
 			MARSHAL.set(buf);
 		}
-		buf[0] = (byte) (int) key;
-		int plain = packet.marshal(buf, 1);
+		writeId(key, buf, 0);
+		int plain = packet.marshal(buf, idBytes);
 		// The stream's order is the wire's, so both happen under the lock: a jump can hand a
 		// connection between tick workers, and for a moment two may send to it.
 		synchronized (streamLock) {
@@ -434,18 +483,21 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 		writeFrame(key, data, packet.getClass().getSimpleName(), deferred);
 	}
 
-	/** One frame on the wire: two bytes of length, one of id, then the compressed bytes. */
+	/**
+	 * One frame on the wire: two bytes of length, the id, then the compressed bytes. The
+	 * length leaves out the id's first byte but counts its second, so the frame decoders
+	 * on both ends, an older release's too, cut a frame the same way whatever its id.
+	 */
 	private void writeFrame(int key, byte[] data, String packetName, boolean deferred) {
-		byte[] header = new byte[3];
+		int idBytes = idBytes(key);
+		int length = idBytes - 1 + data.length;
 
-		System.arraycopy(new byte[] { (byte) key }, 0, header, 2, 1);
+		byte[] bytes = new byte[2 + idBytes + data.length];
 
-		System.arraycopy(new byte[] { (byte) (data.length >>> 8), (byte) data.length }, 0, header, 0, 2);
-
-		byte[] bytes = new byte[header.length + data.length];
-
-		System.arraycopy(header, 0, bytes, 0, header.length);
-		System.arraycopy(data, 0, bytes, header.length, data.length);
+		bytes[0] = (byte) (length >>> 8);
+		bytes[1] = (byte) length;
+		writeId(key, bytes, 2);
+		System.arraycopy(data, 0, bytes, 2 + idBytes, data.length);
 
 		int size = bytes.length;
 

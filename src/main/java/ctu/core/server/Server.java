@@ -100,7 +100,6 @@ public class Server<T> implements Runnable {
 	private int connectionId;
 
 	private final HashMap<Integer, Class<?>> clazzes = new HashMap<>();
-	private int key = 0;
 
 	/**
 	 * Named listener registrations.
@@ -187,8 +186,9 @@ public class Server<T> implements Runnable {
 		return connectionId++;
 	}
 
+	/** Gives the class its packet id; throws when there is none left ({@link Connection#register}). */
 	public void register(Class<?> clazz) {
-		clazzes.put(key++, clazz);
+		Connection.register(clazzes, clazz);
 	}
 
 	public HashMap<Integer, Class<?>> getRegisteredPackets() {

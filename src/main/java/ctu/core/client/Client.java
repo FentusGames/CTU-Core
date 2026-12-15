@@ -86,8 +86,6 @@ public class Client<T> implements Runnable {
 	private final java.util.concurrent.CopyOnWriteArrayList<Listener<T>> pendingListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
 	private HashMap<Integer, Class<?>> clazzes = new HashMap<>();
 
-	private Integer key = 0;
-
 	/** Set on the executor's thread by run(), read by close() on the caller's. */
 	private volatile ChannelFuture future;
 
@@ -220,8 +218,9 @@ public class Client<T> implements Runnable {
 		}
 	}
 
+	/** Gives the class its packet id; throws when there is none left ({@link ctu.core.abstracts.Connection#register}). */
 	public void register(Class<?> clazz) {
-		clazzes.put(key++, clazz);
+		ctu.core.abstracts.Connection.register(clazzes, clazz);
 	}
 
 	public HashMap<Integer, Class<?>> getRegisteredPackets() {
@@ -230,7 +229,6 @@ public class Client<T> implements Runnable {
 
 	public void setRegisteredPackets(HashMap<Integer, Class<?>> packets) {
 		this.clazzes = new HashMap<>(packets);
-		this.key = packets.size();
 	}
 
 	@Override
