@@ -13,6 +13,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -73,8 +74,8 @@ public class Server<T> implements Runnable {
 	/** Max total concurrent connections accepted server-wide, checked pre-TLS-handshake. */
 	private static final int MAX_TOTAL_CONNECTIONS = 20_000;
 
-	/** Source IP -> concurrent accepted connection count, for the caps above. */
-	private final ConcurrentHashMap<String, AtomicInteger> connectionsPerIp = new ConcurrentHashMap<>();
+	/** Source IP -> concurrent accepted connection count, for the cap above. Changed only in {@link #admitPerIp}. */
+	private final ConcurrentHashMap<String, Integer> connectionsPerIp = new ConcurrentHashMap<>();
 
 	private final AtomicInteger totalConnections = new AtomicInteger();
 
@@ -97,7 +98,8 @@ public class Server<T> implements Runnable {
 
 	private SslContext sslCtx;
 
-	private int connectionId;
+	/** The next connection's id. Atomic: every Netty worker thread takes from it, many at once after a restart. */
+	private final AtomicLong connectionId = new AtomicLong();
 
 	private final HashMap<Integer, Class<?>> clazzes = new HashMap<>();
 
@@ -182,8 +184,13 @@ public class Server<T> implements Runnable {
 		t.start();
 	}
 
+	/**
+	 * An id no other connection of this server has or ever had, whichever thread asks.
+	 * The shard maps find a connection by it, and the game knows its trusted server
+	 * links by it, so two connections with one id would be taken for each other.
+	 */
 	public long getNextConnectionId() {
-		return connectionId++;
+		return connectionId.getAndIncrement();
 	}
 
 	/** Gives the class its packet id; throws when there is none left ({@link Connection#register}). */
@@ -551,19 +558,22 @@ public class Server<T> implements Runnable {
 	 * Counts {@code channel} against {@link #MAX_CONNECTIONS_PER_IP} for
 	 * {@code ip} until it closes. False, with nothing counted, when that address
 	 * is already full.
+	 *
+	 * Each change is one step of the map's. Looking the count up first and changing it
+	 * after lost connections: one thread dropped the address as its last connection
+	 * closed while another was counting a new one on the dropped count.
 	 */
 	boolean admitPerIp(Channel channel, String ip) {
-		AtomicInteger ipCount = connectionsPerIp.computeIfAbsent(ip, key -> new AtomicInteger());
-		if (ipCount.incrementAndGet() > MAX_CONNECTIONS_PER_IP) {
-			ipCount.decrementAndGet();
+		boolean[] admitted = { false };
+		connectionsPerIp.compute(ip, (key, open) -> {
+			int count = open == null ? 0 : open;
+			admitted[0] = count < MAX_CONNECTIONS_PER_IP;
+			return admitted[0] ? Integer.valueOf(count + 1) : open;
+		});
+		if (!admitted[0]) {
 			return false;
 		}
-		channel.closeFuture().addListener(future -> {
-			AtomicInteger count = connectionsPerIp.get(ip);
-			if (count != null && count.decrementAndGet() <= 0) {
-				connectionsPerIp.remove(ip, count);
-			}
-		});
+		channel.closeFuture().addListener(future -> connectionsPerIp.computeIfPresent(ip, (key, open) -> open > 1 ? Integer.valueOf(open - 1) : null));
 		return true;
 	}
 
