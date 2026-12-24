@@ -202,10 +202,16 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 
 				while (!iflr.finished()) {
 					int size = iflr.inflate(tmp);
-					if (size == 0 && iflr.needsInput()) {
-						// No more compressed input to consume and stream never
-						// signalled finished() - malformed/truncated data.
-						break;
+					if (size == 0 && !iflr.finished()) {
+						if (iflr.needsInput()) {
+							// No more compressed input to consume and stream never
+							// signalled finished() - malformed/truncated data.
+							break;
+						}
+						// A stream that asks for a preset dictionary (compress() never
+						// makes one) gives nothing however often it is asked: 17 bytes of
+						// it held an I/O thread for good (security audit, 2026-12-24).
+						throw new IOException("Compressed packet needs a preset dictionary - refusing.");
 					}
 					total += size;
 					if (total > MAX_DECOMPRESSED_SIZE) {
