@@ -597,14 +597,16 @@ public class Server<T> implements Runnable {
 
 	/**
 	 * Counts {@code channel} against {@link #MAX_CONNECTIONS_PER_IP} for
-	 * {@code ip} until it closes. False, with nothing counted, when that address
+	 * {@code address} ({@link AddressKey}: an IPv6 one counts with its whole /64)
+	 * until it closes. False, with nothing counted, when that address
 	 * is already full.
 	 *
 	 * Each change is one step of the map's. Looking the count up first and changing it
 	 * after lost connections: one thread dropped the address as its last connection
 	 * closed while another was counting a new one on the dropped count.
 	 */
-	boolean admitPerIp(Channel channel, String ip) {
+	boolean admitPerIp(Channel channel, java.net.InetAddress address) {
+		String ip = address != null ? AddressKey.of(address) : "unknown";
 		boolean[] admitted = { false };
 		connectionsPerIp.compute(ip, (key, open) -> {
 			int count = open == null ? 0 : open;
@@ -711,7 +713,7 @@ public class Server<T> implements Runnable {
 					// once the PROXY header names it (ProxyHeaderHandler): counted
 					// here, every player behind the proxy would share one cap.
 					boolean proxied = peer != null && isTrustedProxy(peer);
-					if (!proxied && !admitPerIp(ch, remoteIp)) {
+					if (!proxied && !admitPerIp(ch, peer != null ? peer.getAddress() : null)) {
 						Log.debug("Rejecting connection from " + remoteIp + ": per-IP connection cap (" + MAX_CONNECTIONS_PER_IP + ") reached.");
 						ch.close();
 						return;

@@ -89,7 +89,7 @@ public final class ProxyHeaderHandler extends ChannelInboundHandlerAdapter {
 
 		InetSocketAddress client = clientAddress(channel);
 		String ip = (client != null) ? client.getAddress().getHostAddress() : "unknown";
-		if (!server.admitPerIp(channel, ip)) {
+		if (!server.admitPerIp(channel, client != null ? client.getAddress() : null)) {
 			Log.debug("Rejecting connection from " + ip + " via proxy " + channel.remoteAddress() + ": per-IP connection cap reached.");
 			ctx.close();
 			return;
