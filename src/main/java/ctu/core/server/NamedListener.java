@@ -1,5 +1,6 @@
 package ctu.core.server;
 
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
@@ -45,12 +46,17 @@ public class NamedListener<T> {
 
 	/**
 	 * Most packet reads one listener holds waiting for its worker. Every packet
-	 * from every connection is queued on every listener, so a listener that
-	 * stalls (a wedged JDBC call) or a flood would otherwise grow this queue
-	 * until the heap ran out. Past the cap new reads are dropped for this
-	 * listener only; connection lifecycle events are always queued.
+	 * from every connection is queued on every listener. Past the cap new reads
+	 * are dropped for this listener only; connection lifecycle events are always
+	 * queued.
 	 */
 	static final int MAX_PENDING_READS = 20_000;
+
+	/** Most of them one connection may hold: ten seconds at the flood cap's full rate. */
+	static final int MAX_PENDING_READS_EACH = 1_000;
+
+	/** Reads waiting per connection id; an entry goes when its last read has run. */
+	private final ConcurrentHashMap<Long, Integer> pendingBy = new ConcurrentHashMap<>();
 
 	/** How often a listener that is dropping reads says so, at most. */
 	private static final long DROP_LOG_INTERVAL_MS = 10_000;
@@ -189,28 +195,38 @@ public class NamedListener<T> {
 		queue.offer(r);
 	}
 
-	/** Queue a packet read, unless {@link #MAX_PENDING_READS} are already waiting. */
-	void enqueueRead(Runnable r) {
+	/**
+	 * Queue a packet read, unless {@link #MAX_PENDING_READS} are already waiting, or
+	 * {@link #MAX_PENDING_READS_EACH} from this connection ({@code exempt}: a bridge peer
+	 * carries every player's packets on one connection).
+	 */
+	void enqueueRead(long connectionId, boolean exempt, Runnable r) {
 		if (!running) {
 			return;
 		}
 
-		if (pendingReads.incrementAndGet() > MAX_PENDING_READS) {
-			pendingReads.decrementAndGet();
+		boolean full = pendingBy.merge(connectionId, 1, Integer::sum) > MAX_PENDING_READS_EACH && !exempt;
+		if (pendingReads.incrementAndGet() > MAX_PENDING_READS || full) {
+			readDone(connectionId);
 			int dropped = droppedReads.incrementAndGet();
 			long now = System.currentTimeMillis();
 			if (now - lastDropLogMs >= DROP_LOG_INTERVAL_MS) {
 				lastDropLogMs = now;
 				droppedReads.addAndGet(-dropped);
-				Log.warn("Listener [" + name + "] backlog full (" + MAX_PENDING_READS + " reads); dropped " + dropped + " packet read(s)");
+				Log.warn("Listener [" + name + "] backlog full (" + pendingReads.get() + " reads waiting); dropped " + dropped + " packet read(s)");
 			}
 			return;
 		}
 
 		queue.offer(() -> {
-			pendingReads.decrementAndGet();
+			readDone(connectionId);
 			r.run();
 		});
+	}
+
+	private void readDone(long connectionId) {
+		pendingReads.decrementAndGet();
+		pendingBy.computeIfPresent(connectionId, (id, n) -> n > 1 ? n - 1 : null);
 	}
 
 	/** Packet reads waiting for this listener's worker. */
@@ -232,5 +248,6 @@ public class NamedListener<T> {
 
 		queue.clear();
 		pendingReads.set(0);
+		pendingBy.clear();
 	}
 }

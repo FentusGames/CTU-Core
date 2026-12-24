@@ -112,40 +112,75 @@ public class Log {
 
 	public static void error(String message, Throwable throwable) {
 		error(message);
-		if (throwable != null) {
-			error(stackTraceToString(throwable));
-		}
+		trace(Level.ERROR, errorMethod, throwable);
 	}
 
 	public static void warn(String message, Throwable throwable) {
 		warn(message);
-		if (throwable != null) {
-			warn(stackTraceToString(throwable));
-		}
+		trace(Level.WARN, warnMethod, throwable);
 	}
 
 	public static void debug(String message, Throwable throwable) {
 		debug(message);
-		if (throwable != null) {
-			debug(stackTraceToString(throwable));
+		trace(Level.DEBUG, debugMethod, throwable);
+	}
+
+	private static void trace(Level level, Method method, Throwable throwable) {
+		if (throwable != null && enabled(level, method)) {
+			write(method, stackTrace(throwable));
 		}
 	}
 
-	private static String stackTraceToString(Throwable throwable) {
+	/** The stack trace, every line of it indented: a line that starts at the margin is always a message. */
+	static String stackTrace(Throwable throwable) {
 		java.io.StringWriter sw = new java.io.StringWriter();
 		throwable.printStackTrace(new java.io.PrintWriter(sw));
-		return sw.toString();
+		StringBuilder out = new StringBuilder();
+		for (String line : sw.toString().split("\\R")) {
+			out.append(line.startsWith("\t") ? "" : "\t").append(oneLine(line)).append('\n');
+		}
+		return out.toString();
+	}
+
+	/** {@code message} on one line: its line breaks and other control characters are written out, tabs stay. */
+	public static String oneLine(String message) {
+		if (message == null) {
+			return null;
+		}
+		StringBuilder out = null;
+		for (int i = 0; i < message.length(); i++) {
+			char c = message.charAt(i);
+			boolean breaks = c != '\t' && Character.isISOControl(c) || c == '\u2028' || c == '\u2029';
+			if (breaks && out == null) {
+				out = new StringBuilder(message.length() + 16).append(message, 0, i);
+			}
+			if (out == null) {
+				continue;
+			}
+			if (!breaks) {
+				out.append(c);
+			} else if (c == '\n') {
+				out.append("\\n");
+			} else if (c == '\r') {
+				out.append("\\r");
+			} else {
+				out.append(String.format("\\u%04x", (int) c));
+			}
+		}
+		return out != null ? out.toString() : message;
+	}
+
+	private static boolean enabled(Level level, Method method) {
+		return LOGGING_ENABLED && logger != null && method != null && level.getValue() >= LOG_LEVEL.getValue();
 	}
 
 	private static void log(Level level, Method method, String message) {
-		if (!LOGGING_ENABLED || logger == null || method == null) {
-			return;
+		if (enabled(level, method)) {
+			write(method, oneLine(message));
 		}
+	}
 
-		if (level.getValue() < LOG_LEVEL.getValue()) {
-			return;
-		}
-
+	private static void write(Method method, String message) {
 		try {
 			method.invoke(logger, message);
 		} catch (IllegalAccessException | InvocationTargetException e) {

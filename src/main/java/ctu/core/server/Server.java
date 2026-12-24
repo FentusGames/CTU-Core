@@ -15,6 +15,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiPredicate;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
@@ -117,6 +118,14 @@ public class Server<T> implements Runnable {
 	 * handful of listeners that log it in, instead of every listener there is.
 	 */
 	private volatile BiPredicate<Connection<T>, Packet> packetGate;
+
+	/**
+	 * Asked on the listener's own thread right before a queued read runs, since the
+	 * packet gate answered when the packet arrived and its session may have ended while
+	 * it waited. Null refuses the read; otherwise what it returns is run after the read,
+	 * whatever happens in it. Null (the default) runs every read.
+	 */
+	private volatile Function<Connection<T>, Runnable> readGuard;
 
 	/**
 	 * As {@link #packetGate}, asked before the packet is decoded, with only its type
@@ -467,15 +476,22 @@ public class Server<T> implements Runnable {
 	}
 
 	public void dispatchChannelActive(ServerConnectionHandler<T> connection) {
-		forEachListenerEnqueue(nl -> nl.listener.channelActive(connection), "channelActive", false);
+		forEachListenerEnqueue(nl -> nl.listener.channelActive(connection), "channelActive");
 	}
 
 	public void dispatchChannelInactive(ServerConnectionHandler<T> connection) {
-		forEachListenerEnqueue(nl -> nl.listener.channelInactive(connection), "channelInactive", false);
+		forEachListenerEnqueue(nl -> nl.listener.channelInactive(connection), "channelInactive");
 	}
 
+	/** A connection ended by an error is over like any other: each listener hears of the error, then that it is inactive. */
 	public void dispatchChannelExceptionCaught(ServerConnectionHandler<T> connection) {
-		forEachListenerEnqueue(nl -> nl.listener.channelExceptionCaught(connection), "channelExceptionCaught", false);
+		forEachListenerEnqueue(nl -> {
+			try {
+				nl.listener.channelExceptionCaught(connection);
+			} finally {
+				nl.listener.channelInactive(connection);
+			}
+		}, "channelExceptionCaught");
 	}
 
 	public void dispatchChannelRead(ServerConnectionHandler<T> connection, Packet packet) {
@@ -493,7 +509,38 @@ public class Server<T> implements Runnable {
 				return;
 			}
 		}
-		forEachListenerEnqueue(nl -> nl.listener.channelRead(connection, packet), "channelRead", true);
+		boolean exempt = isFloodExempt(connection);
+		for (NamedListener<T> nl : listeners) {
+			nl.enqueueRead(connection.getConnectionID(), exempt, () -> runRead(nl, connection, packet));
+		}
+	}
+
+	/** One listener's queued read, on its thread. See {@link #readGuard}. */
+	void runRead(NamedListener<T> nl, ServerConnectionHandler<T> connection, Packet packet) {
+		try {
+			Function<Connection<T>, Runnable> guard = readGuard;
+			if (guard == null) {
+				nl.listener.channelRead(connection, packet);
+				return;
+			}
+			Runnable leave = guard.apply(connection);
+			if (leave == null) {
+				Log.trace("Read guard dropped " + packet.getClass().getSimpleName() + " (conn: " + connection.getConnectionID() + ")");
+				return;
+			}
+			try {
+				nl.listener.channelRead(connection, packet);
+			} finally {
+				leave.run();
+			}
+		} catch (Throwable t) {
+			Log.error("Listener [" + nl.name + "] failed during channelRead", t);
+		}
+	}
+
+	/** See {@link #readGuard}. */
+	public void setReadGuard(Function<Connection<T>, Runnable> guard) {
+		this.readGuard = guard;
 	}
 
 	/** See {@link #packetGate}. Null admits everything (the default). */
@@ -633,7 +680,7 @@ public class Server<T> implements Runnable {
 	 * ({@link NamedListener#MAX_PENDING_READS}); connection lifecycle events are
 	 * never dropped, so a session is always cleaned up.
 	 */
-	private void forEachListenerEnqueue(NamedListenerAction<T> action, String opName, boolean read) {
+	private void forEachListenerEnqueue(NamedListenerAction<T> action, String opName) {
 		for (NamedListener<T> nl : listeners) {
 			Runnable task = () -> {
 				try {
@@ -642,11 +689,7 @@ public class Server<T> implements Runnable {
 					Log.error("Listener [" + nl.name + "] failed during " + opName, t);
 				}
 			};
-			if (read) {
-				nl.enqueueRead(task);
-			} else {
-				nl.enqueue(task);
-			}
+			nl.enqueue(task);
 		}
 	}
 

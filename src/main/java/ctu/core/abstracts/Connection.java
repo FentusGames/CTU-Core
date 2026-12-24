@@ -93,6 +93,7 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 
 		if (clazz == null) {
 			Log.debug("Packet with an unknown id: " + id);
+			unreadable();
 			return null;
 		}
 
@@ -106,13 +107,19 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 			packet.unmarshal(compression.decompress(Arrays.copyOfRange(bytes, 2 + idBytes(id), bytes.length)), 0);
 			return packet;
 		} catch (final InstantiationException | IllegalAccessException | InvocationTargetException | NoSuchMethodException | SecurityException | BufferUnderflowException e) {
-			Log.error("Packet instantiation/unmarshal error", e);
+			// One line and no stack trace: anyone can send bytes that do not read.
+			Log.debug("Unreadable " + clazz.getSimpleName() + ": " + e);
 		} catch (final InputMismatchException | IOException | ArrayIndexOutOfBoundsException | NegativeArraySizeException e) {
 			Log.debug("Packet parse error: " + e.getMessage());
 		}
 
 		// Unreadable: nobody gets it, not even as an empty packet of its type.
+		unreadable();
 		return null;
+	}
+
+	/** Told of every frame that could not be read. A server closes a connection that keeps sending them. */
+	protected void unreadable() {
 	}
 
 	/** A frame from {@link #sendTCPStreamed}: inflated in the stream's order, its packet's id first inside. */
@@ -227,9 +234,7 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 							// signalled finished() - malformed/truncated data.
 							break;
 						}
-						// A stream that asks for a preset dictionary (compress() never
-						// makes one) gives nothing however often it is asked: 17 bytes of
-						// it held an I/O thread for good (security audit, 2026-12-24).
+						// It asks for a preset dictionary, which compress() never uses.
 						throw new IOException("Compressed packet needs a preset dictionary - refusing.");
 					}
 					total += size;

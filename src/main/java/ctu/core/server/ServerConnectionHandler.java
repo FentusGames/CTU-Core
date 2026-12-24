@@ -36,6 +36,12 @@ public class ServerConnectionHandler<T> extends Connection<T> {
 	static final long FLOOD_WINDOW_NANOS = 5_000_000_000L;
 	static final int FLOOD_MAX_DROPS = 500;
 
+	/** Frames that do not read before the connection is closed. A real client of this release sends none. */
+	static final int MAX_UNREADABLE = 20;
+
+	/** Only touched on the channel's event loop, like the flood bucket. */
+	private int unreadable = 0;
+
 	private final Server<T> server;
 
 	// Flood bucket state. channelRead0 for one channel always runs on that
@@ -189,6 +195,29 @@ public class ServerConnectionHandler<T> extends Connection<T> {
 	@Override
 	protected boolean decodes(Class<?> type) {
 		return server.decodesFrom(this, type);
+	}
+
+	@Override
+	protected void unreadable() {
+		if (++unreadable != MAX_UNREADABLE || server.isFloodExempt(this)) {
+			return;
+		}
+		Log.warn("Closing connection " + getConnectionID() + " (user " + getUserID() + ", " + describeRemote() + "): " + MAX_UNREADABLE + " frames could not be read");
+		if (getCtx() != null) {
+			getCtx().close();
+		}
+	}
+
+	/**
+	 * Takes the connection off the server and closes it. What was sent before goes out
+	 * first (both are tasks of the channel's event loop, in order).
+	 */
+	@Override
+	public void remove(Server<T> server) {
+		super.remove(server);
+		if (getCtx() != null) {
+			getCtx().close();
+		}
 	}
 
 	@Override
