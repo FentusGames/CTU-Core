@@ -119,6 +119,13 @@ public class Server<T> implements Runnable {
 	private volatile BiPredicate<Connection<T>, Packet> packetGate;
 
 	/**
+	 * As {@link #packetGate}, asked before the packet is decoded, with only its type
+	 * known: a connection that may not send a type never has the server decode one.
+	 * Null decodes everything.
+	 */
+	private volatile BiPredicate<Connection<T>, Class<?>> typeGate;
+
+	/**
 	 * Connections the per-connection flood cap in {@link ServerConnectionHandler}
 	 * never throttles, such as another server's bridge link, which carries every
 	 * player's transfer on one connection. Null exempts none.
@@ -492,6 +499,40 @@ public class Server<T> implements Runnable {
 	/** See {@link #packetGate}. Null admits everything (the default). */
 	public void setPacketGate(BiPredicate<Connection<T>, Packet> gate) {
 		this.packetGate = gate;
+	}
+
+	/** See {@link #setMaxInboundPacket}. */
+	private volatile int maxInboundPacket = Integer.MAX_VALUE;
+
+	/**
+	 * The most a packet from a client may inflate to, bytes, under the 64 KB every end has.
+	 * A server whose packets are small sets it near their size: a big one full of junk
+	 * makes far more objects than any real packet.
+	 */
+	public void setMaxInboundPacket(int bytes) {
+		this.maxInboundPacket = bytes;
+	}
+
+	int getMaxInboundPacket() {
+		return maxInboundPacket;
+	}
+
+	/** See {@link #typeGate}. Null decodes everything (the default). */
+	public void setTypeGate(BiPredicate<Connection<T>, Class<?>> gate) {
+		this.typeGate = gate;
+	}
+
+	boolean decodesFrom(Connection<T> connection, Class<?> type) {
+		BiPredicate<Connection<T>, Class<?>> gate = typeGate;
+		if (gate == null) {
+			return true;
+		}
+		try {
+			return gate.test(connection, type);
+		} catch (RuntimeException e) {
+			Log.error("Type gate failed on " + type.getSimpleName() + "; dropping it", e);
+			return false;
+		}
 	}
 
 	/** See {@link #floodExemption}. Null exempts no connection (the default). */

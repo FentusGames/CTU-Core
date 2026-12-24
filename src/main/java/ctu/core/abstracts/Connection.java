@@ -96,18 +96,23 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 			return null;
 		}
 
-		Packet packet = null;
+		if (!decodes(clazz)) {
+			Log.trace("Packet not decoded: " + clazz.getSimpleName());
+			return null;
+		}
 
 		try {
-			packet = (Packet) clazz.getConstructor().newInstance();
+			Packet packet = (Packet) clazz.getConstructor().newInstance();
 			packet.unmarshal(compression.decompress(Arrays.copyOfRange(bytes, 2 + idBytes(id), bytes.length)), 0);
+			return packet;
 		} catch (final InstantiationException | IllegalAccessException | InvocationTargetException | NoSuchMethodException | SecurityException | BufferUnderflowException e) {
 			Log.error("Packet instantiation/unmarshal error", e);
 		} catch (final InputMismatchException | IOException | ArrayIndexOutOfBoundsException | NegativeArraySizeException e) {
 			Log.debug("Packet parse error: " + e.getMessage());
 		}
 
-		return packet;
+		// Unreadable: nobody gets it, not even as an empty packet of its type.
+		return null;
 	}
 
 	/** A frame from {@link #sendTCPStreamed}: inflated in the stream's order, its packet's id first inside. */
@@ -149,6 +154,20 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 			Log.error("Streamed packet parse error", e);
 		}
 		return null;
+	}
+
+	/**
+	 * Whether a packet of this type is worth decoding at all, asked with only its id read.
+	 * Decoding is where a hostile packet costs most, so what this end would drop anyway
+	 * is dropped here (a server asks its type gate, {@code Server.setTypeGate}).
+	 */
+	protected boolean decodes(Class<?> type) {
+		return true;
+	}
+
+	/** The most a packet may inflate to on this end; see {@link #MAX_DECOMPRESSED_SIZE}. */
+	protected int maxDecompressed() {
+		return MAX_DECOMPRESSED_SIZE;
 	}
 
 	/** Whether this end reads {@link #STREAM_FRAME_ID} frames: only a client does, as only a server sends them. */
@@ -214,8 +233,8 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 						throw new IOException("Compressed packet needs a preset dictionary - refusing.");
 					}
 					total += size;
-					if (total > MAX_DECOMPRESSED_SIZE) {
-						throw new IOException("Decompressed packet exceeds " + MAX_DECOMPRESSED_SIZE
+					if (total > maxDecompressed()) {
+						throw new IOException("Decompressed packet exceeds " + maxDecompressed()
 								+ " bytes - refusing (possible decompression bomb).");
 					}
 					baos.write(tmp, 0, size);

@@ -186,6 +186,16 @@ public class ServerConnectionHandler<T> extends Connection<T> {
 		}
 	}
 
+	@Override
+	protected boolean decodes(Class<?> type) {
+		return server.decodesFrom(this, type);
+	}
+
+	@Override
+	protected int maxDecompressed() {
+		return Math.min(super.maxDecompressed(), server.getMaxInboundPacket());
+	}
+
 	/**
 	 * Takes one token for a frame arriving at {@code nowNanos}. False drops the
 	 * frame; a connection over {@link #FLOOD_MAX_DROPS} in one window is also
