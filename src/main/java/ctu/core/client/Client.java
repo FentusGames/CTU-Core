@@ -55,6 +55,11 @@ import io.netty.util.concurrent.FutureListener;
  * @param  <T>
  */
 public class Client<T> implements Runnable {
+	/** Seconds between pings, at most. A client with a short timeout pings sooner, at 0.8 of it: its own
+	 *  timeout has to see an answer. One with a longer timeout keeps this pace, so that waiting longer
+	 *  on a bad line never means asking less often. */
+	private static final int PING_SECONDS_MAX = 8;
+
 	// Creating a thread pool with a cached pool of threads.
 	private ScheduledExecutorService executorService = Executors.newScheduledThreadPool(32);
 
@@ -179,6 +184,7 @@ public class Client<T> implements Runnable {
 		this.callbackConnect = callbackConnect;
 
 		executorService.execute(this);
+		int pingSeconds = Math.min(PING_SECONDS_MAX, (int) (timeout * 0.8F));
 		pingTask = executorService.scheduleAtFixedRate(new Runnable() {
 			@Override
 			public void run() {
@@ -189,7 +195,7 @@ public class Client<T> implements Runnable {
 					}
 				}
 			}
-		}, (int) (timeout * 0.8F), (int) (timeout * 0.8F), TimeUnit.SECONDS);
+		}, pingSeconds, pingSeconds, TimeUnit.SECONDS);
 	}
 
 	public void reset() {
