@@ -7,6 +7,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import ctu.core.interfaces.Listener;
@@ -55,8 +56,28 @@ public class NamedListener<T> {
 	/** Most of them one connection may hold: ten seconds at the flood cap's full rate. */
 	static final int MAX_PENDING_READS_EACH = 1_000;
 
+	/**
+	 * What the packets waiting for one listener may weigh together, bytes of heap as
+	 * {@link #weightOf} reckons them, and what those of one connection may: a count alone lets
+	 * the same number of large packets take many times the memory. An eighth of the heap, and
+	 * no more than 256 MB of a large one.
+	 */
+	static final long MAX_PENDING_WEIGHT = Math.min(256L << 20, Runtime.getRuntime().maxMemory() / 8);
+	static final long MAX_PENDING_WEIGHT_EACH = MAX_PENDING_WEIGHT / 16;
+
+	/** Heap a decoded packet may take for each byte it had inflated: a list entry of one byte is an object and a reference. */
+	private static final int HEAP_PER_BYTE = 40;
+	/** And for the packet itself and its place in the queue. */
+	private static final int HEAP_PER_READ = 500;
+
 	/** Reads waiting per connection id; an entry goes when its last read has run. */
-	private final ConcurrentHashMap<Long, Integer> pendingBy = new ConcurrentHashMap<>();
+	private final ConcurrentHashMap<Long, Pending> pendingBy = new ConcurrentHashMap<>();
+
+	/** One connection's reads waiting. Changed only inside a step of {@link #pendingBy}. */
+	private static final class Pending {
+		int reads;
+		long weight;
+	}
 
 	/** How often a listener that is dropping reads says so, at most. */
 	private static final long DROP_LOG_INTERVAL_MS = 10_000;
@@ -68,6 +89,9 @@ public class NamedListener<T> {
 
 	/** Reads queued and not yet run, against {@link #MAX_PENDING_READS}. */
 	private final AtomicInteger pendingReads = new AtomicInteger();
+
+	/** What they weigh, against {@link #MAX_PENDING_WEIGHT}. */
+	private final AtomicLong pendingWeight = new AtomicLong();
 
 	/** Reads dropped since the last drop log line, and when that line was written. */
 	private final AtomicInteger droppedReads = new AtomicInteger();
@@ -195,43 +219,68 @@ public class NamedListener<T> {
 		queue.offer(r);
 	}
 
+	/** The most heap a packet of {@code plainBytes} inflated bytes is taken to hold while it waits. */
+	static long weightOf(int plainBytes) {
+		return HEAP_PER_READ + (long) HEAP_PER_BYTE * plainBytes;
+	}
+
 	/**
 	 * Queue a packet read, unless {@link #MAX_PENDING_READS} are already waiting, or
 	 * {@link #MAX_PENDING_READS_EACH} from this connection ({@code exempt}: a bridge peer
-	 * carries every player's packets on one connection).
+	 * carries every player's packets on one connection), or {@code weight} is more than
+	 * {@link #MAX_PENDING_WEIGHT} has room for.
 	 */
-	void enqueueRead(long connectionId, boolean exempt, Runnable r) {
+	void enqueueRead(long connectionId, boolean exempt, long weight, Runnable r) {
 		if (!running) {
 			return;
 		}
 
-		boolean full = pendingBy.merge(connectionId, 1, Integer::sum) > MAX_PENDING_READS_EACH && !exempt;
-		if (pendingReads.incrementAndGet() > MAX_PENDING_READS || full) {
-			readDone(connectionId);
+		boolean[] full = { false };
+		pendingBy.compute(connectionId, (id, p) -> {
+			Pending mine = p == null ? new Pending() : p;
+			mine.reads++;
+			mine.weight += weight;
+			full[0] = !exempt && (mine.reads > MAX_PENDING_READS_EACH || mine.weight > MAX_PENDING_WEIGHT_EACH);
+			return mine;
+		});
+		boolean over = pendingReads.incrementAndGet() > MAX_PENDING_READS;
+		over |= pendingWeight.addAndGet(weight) > MAX_PENDING_WEIGHT;
+		if (over || full[0]) {
+			readDone(connectionId, weight);
 			int dropped = droppedReads.incrementAndGet();
 			long now = System.currentTimeMillis();
 			if (now - lastDropLogMs >= DROP_LOG_INTERVAL_MS) {
 				lastDropLogMs = now;
 				droppedReads.addAndGet(-dropped);
-				Log.warn("Listener [" + name + "] backlog full (" + pendingReads.get() + " reads waiting); dropped " + dropped + " packet read(s)");
+				Log.warn("Listener [" + name + "] backlog full (" + pendingReads.get() + " reads waiting, " + (pendingWeight.get() >> 20) + " MB); dropped " + dropped + " packet read(s)");
 			}
 			return;
 		}
 
 		queue.offer(() -> {
-			readDone(connectionId);
+			readDone(connectionId, weight);
 			r.run();
 		});
 	}
 
-	private void readDone(long connectionId) {
+	private void readDone(long connectionId, long weight) {
 		pendingReads.decrementAndGet();
-		pendingBy.computeIfPresent(connectionId, (id, n) -> n > 1 ? n - 1 : null);
+		pendingWeight.addAndGet(-weight);
+		pendingBy.computeIfPresent(connectionId, (id, p) -> {
+			p.reads--;
+			p.weight -= weight;
+			return p.reads > 0 ? p : null;
+		});
 	}
 
 	/** Packet reads waiting for this listener's worker. */
 	int getPendingReads() {
 		return pendingReads.get();
+	}
+
+	/** What they weigh ({@link #weightOf}). */
+	long getPendingWeight() {
+		return pendingWeight.get();
 	}
 
 	void shutdown() {
@@ -248,6 +297,7 @@ public class NamedListener<T> {
 
 		queue.clear();
 		pendingReads.set(0);
+		pendingWeight.set(0);
 		pendingBy.clear();
 	}
 }

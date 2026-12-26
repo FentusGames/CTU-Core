@@ -5,9 +5,11 @@ import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.net.InetSocketAddress;
 import java.nio.BufferUnderflowException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.InputMismatchException;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
@@ -40,9 +42,8 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 	private final T connectionObject;
 	private boolean inactive = false;
 
-	// This field is a list of acceptable classes that the Connection class can check against when handling packets.
-	private HashMap<Integer, Class<?>> clazzesIntegerClazz = new HashMap<>();
-	private HashMap<String, Integer> clazzesStringInteger = new HashMap<>();
+	// The acceptable classes that the Connection class can check against when handling packets.
+	private PacketTable table = PacketTable.EMPTY;
 
 	// Bandwidth tracking per packet type: packetName -> [count, totalBytes]
 	private final ConcurrentHashMap<String, long[]> packetBytesSent = new ConcurrentHashMap<>();
@@ -89,7 +90,7 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 
 		final int id = readId(bytes, 2);
 
-		final Class<?> clazz = clazzesIntegerClazz.get(id);
+		final Class<?> clazz = table.classOf(id);
 
 		if (clazz == null) {
 			Log.debug("Packet with an unknown id: " + id);
@@ -104,7 +105,9 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 
 		try {
 			Packet packet = (Packet) clazz.getConstructor().newInstance();
-			packet.unmarshal(compression.decompress(Arrays.copyOfRange(bytes, 2 + idBytes(id), bytes.length)), 0);
+			byte[] plain = compression.decompress(Arrays.copyOfRange(bytes, 2 + idBytes(id), bytes.length));
+			packet.unmarshal(plain, 0);
+			decoded(plain.length);
 			return packet;
 		} catch (final InstantiationException | IllegalAccessException | InvocationTargetException | NoSuchMethodException | SecurityException | BufferUnderflowException e) {
 			// One line and no stack trace: anyone can send bytes that do not read.
@@ -116,6 +119,10 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 		// Unreadable: nobody gets it, not even as an empty packet of its type.
 		unreadable();
 		return null;
+	}
+
+	/** Told how many bytes the packet just read had once inflated. */
+	protected void decoded(int plainBytes) {
 	}
 
 	/** Told of every frame that could not be read. A server closes a connection that keeps sending them. */
@@ -142,7 +149,7 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 			}
 			byte[] out = plain.toByteArray();
 			int id = readId(out, 0);
-			Class<?> clazz = clazzesIntegerClazz.get(id);
+			Class<?> clazz = table.classOf(id);
 			if (clazz == null) {
 				Log.debug("Streamed packet with an unknown id: " + id);
 				return null;
@@ -456,7 +463,7 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 			return;
 		}
 		String packetName = packet.getClass().getSimpleName();
-		Integer key = clazzesStringInteger.get(packetName);
+		Integer key = table.idOf(packetName);
 		if (key == null) {
 			Log.debug("Cannot send unregistered packet: " + packetName);
 			return;
@@ -496,7 +503,7 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 			return;
 		}
 
-		Integer key = clazzesStringInteger.get(packet.getClass().getSimpleName());
+		Integer key = table.idOf(packet.getClass().getSimpleName());
 
 		if (key == null) {
 			Log.debug("Cannot send unregistered packet: " + packet.getClass().getSimpleName());
@@ -514,11 +521,60 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 	}
 
 	/**
+	 * Marshals, compresses and frames {@code packets} once, in order, for {@link #sendEncoded}
+	 * on this connection or any other of the same end: they share its packet ids.
+	 *
+	 * @param name what the bandwidth counts call them
+	 * @throws IllegalArgumentException for a packet whose class is not registered
+	 */
+	public EncodedPackets encode(String name, List<? extends Packet> packets) {
+		List<byte[]> frames = new ArrayList<>(packets.size());
+		for (Packet packet : packets) {
+			Integer key = table.idOf(packet.getClass().getSimpleName());
+			byte[] data = key == null ? null : packetToBytes(compression, packet);
+			if (data == null) {
+				throw new IllegalArgumentException("Cannot encode " + packet.getClass().getSimpleName());
+			}
+			frames.add(frame(key, data));
+		}
+		return new EncodedPackets(name, frames);
+	}
+
+	/**
+	 * Sends what {@link #encode} made, a block of up to {@link #DEFERRED_FLUSH_BYTES} at a
+	 * time: the next goes once the one before is on the socket, so however many
+	 * connections are sent a lot at once, each holds one block and not all of it. Other
+	 * packets sent meanwhile go between the blocks. {@code done} runs once, when the last
+	 * is out or the connection is gone; it may run on the event loop, so it must be short.
+	 */
+	public void sendEncoded(EncodedPackets packets, Runnable done) {
+		sendBlock(packets, 0, done);
+	}
+
+	private void sendBlock(EncodedPackets packets, int index, Runnable done) {
+		if (index >= packets.blocks() || isInactive() || ctx == null) {
+			done.run();
+			return;
+		}
+		byte[] block = packets.block(index);
+		countSent(packets.name(), block.length);
+		// Wrapped, not copied, and shared by every connection it goes to: nothing writes to it.
+		ctx.writeAndFlush(Unpooled.wrappedBuffer(block)).addListener(future -> {
+			if (future.isSuccess()) {
+				sendBlock(packets, index + 1, done);
+			} else {
+				Log.debug("TCP send failed: " + future.cause().getMessage() + " - " + packets.name() + ", block " + index);
+				done.run();
+			}
+		});
+	}
+
+	/**
 	 * One frame on the wire: two bytes of length, the id, then the compressed bytes. The
 	 * length leaves out the id's first byte but counts its second, so the frame decoders
 	 * on both ends, an older release's too, cut a frame the same way whatever its id.
 	 */
-	private void writeFrame(int key, byte[] data, String packetName, boolean deferred) {
+	private static byte[] frame(int key, byte[] data) {
 		int idBytes = idBytes(key);
 		int length = idBytes - 1 + data.length;
 
@@ -528,15 +584,24 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 		bytes[1] = (byte) length;
 		writeId(key, bytes, 2);
 		System.arraycopy(data, 0, bytes, 2 + idBytes, data.length);
+		return bytes;
+	}
 
-		int size = bytes.length;
-
-		// Track bandwidth per packet type
+	/** Tracks bandwidth per packet type. */
+	private void countSent(String packetName, int size) {
 		packetBytesSent.computeIfAbsent(packetName, unused -> new long[2]);
 		long[] stats = packetBytesSent.get(packetName);
 		stats[0]++;
 		stats[1] += size;
 		totalBytesSent.addAndGet(size);
+	}
+
+	private void writeFrame(int key, byte[] data, String packetName, boolean deferred) {
+		byte[] bytes = frame(key, data);
+
+		int size = bytes.length;
+
+		countSent(packetName, size);
 
 		if (ctx == null) {
 			Log.debug("TCP send failed (not connected) - Packet: " + packetName + ", Size: " + size + " bytes.");
@@ -573,14 +638,12 @@ public class Connection<T> extends SimpleChannelInboundHandler<ByteBuf> {
 	 * @param clazzes
 	 */
 	public void setClazzes(HashMap<Integer, Class<?>> clazzes) {
-		clazzes.forEach((key, value) -> {
-			String name = value.getSimpleName();
+		setPacketTable(new PacketTable(clazzes));
+	}
 
-			Log.debug(String.format("Packet %s set to key %s", name, key));
-
-			clazzesIntegerClazz.put(key, value);
-			clazzesStringInteger.put(name, key);
-		});
+	/** As {@link #setClazzes}, with a table many connections share. */
+	public void setPacketTable(PacketTable table) {
+		this.table = table;
 	}
 
 	protected void setConnectionID(long connectionID) {

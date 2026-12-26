@@ -42,6 +42,9 @@ public class ServerConnectionHandler<T> extends Connection<T> {
 	/** Only touched on the channel's event loop, like the flood bucket. */
 	private int unreadable = 0;
 
+	/** What the packet being read had inflated to, bytes. */
+	private int plainBytes = 0;
+
 	private final Server<T> server;
 
 	// Flood bucket state. channelRead0 for one channel always runs on that
@@ -181,7 +184,7 @@ public class ServerConnectionHandler<T> extends Connection<T> {
 
 		// Dispatch to listeners on their own threads (one thread per listener).
 		if (packet != null) {
-			server.dispatchChannelRead(this, packet);
+			server.dispatchChannelRead(this, packet, plainBytes);
 		}
 
 		if (Log.isTraceEnabled()) {
@@ -195,6 +198,11 @@ public class ServerConnectionHandler<T> extends Connection<T> {
 	@Override
 	protected boolean decodes(Class<?> type) {
 		return server.decodesFrom(this, type);
+	}
+
+	@Override
+	protected void decoded(int plainBytes) {
+		this.plainBytes = plainBytes;
 	}
 
 	@Override

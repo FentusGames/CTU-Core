@@ -185,6 +185,10 @@ public class Client<T> implements Runnable {
 
 		executorService.execute(this);
 		int pingSeconds = Math.min(PING_SECONDS_MAX, (int) (timeout * 0.8F));
+		// Started again after the server closed the connection: the last start's pings end here.
+		if (pingTask != null) {
+			pingTask.cancel(false);
+		}
 		pingTask = executorService.scheduleAtFixedRate(new Runnable() {
 			@Override
 			public void run() {

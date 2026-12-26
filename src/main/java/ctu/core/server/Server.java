@@ -23,6 +23,7 @@ import javax.net.ssl.SSLException;
 
 import ctu.core.abstracts.Connection;
 import ctu.core.abstracts.Packet;
+import ctu.core.abstracts.PacketTable;
 import ctu.core.interfaces.Listener;
 import ctu.core.logger.Log;
 import io.netty.bootstrap.ServerBootstrap;
@@ -72,10 +73,17 @@ public class Server<T> implements Runnable {
 	 */
 	private static final int MAX_CONNECTIONS_PER_IP = Math.max(10, Integer.getInteger("ctu.test.maxConnectionsPerIp", 10));
 
+	/**
+	 * Max concurrent connections accepted from one IPv6 /48 ({@link AddressKey#siteOf}), whose
+	 * 65,536 networks each have the cap above to themselves. A site has one or two of them in
+	 * use, so this is ten full ones.
+	 */
+	private static final int MAX_CONNECTIONS_PER_SITE = 10 * MAX_CONNECTIONS_PER_IP;
+
 	/** Max total concurrent connections accepted server-wide, checked pre-TLS-handshake. */
 	private static final int MAX_TOTAL_CONNECTIONS = 20_000;
 
-	/** Source IP -> concurrent accepted connection count, for the cap above. Changed only in {@link #admitPerIp}. */
+	/** Source IP or IPv6 site -> concurrent accepted connection count, for the caps above. Changed only in {@link #take} and {@link #giveBack}. */
 	private final ConcurrentHashMap<String, Integer> connectionsPerIp = new ConcurrentHashMap<>();
 
 	private final AtomicInteger totalConnections = new AtomicInteger();
@@ -103,6 +111,9 @@ public class Server<T> implements Runnable {
 	private final AtomicLong connectionId = new AtomicLong();
 
 	private final HashMap<Integer, Class<?>> clazzes = new HashMap<>();
+
+	/** {@link #clazzes} as every connection reads them, made at the first one; null when a class was registered since. */
+	private volatile PacketTable packetTable;
 
 	/**
 	 * Named listener registrations.
@@ -212,6 +223,23 @@ public class Server<T> implements Runnable {
 	/** Gives the class its packet id; throws when there is none left ({@link Connection#register}). */
 	public void register(Class<?> clazz) {
 		Connection.register(clazzes, clazz);
+		packetTable = null;
+	}
+
+	/** One table for every connection, logged once: with hundreds of classes a line each per connection would be most of the log. */
+	PacketTable packetTable() {
+		PacketTable table = packetTable;
+		if (table == null || table.size() != clazzes.size()) {
+			synchronized (clazzes) {
+				table = packetTable;
+				if (table == null || table.size() != clazzes.size()) {
+					table = new PacketTable(clazzes);
+					clazzes.forEach((id, clazz) -> Log.debug("Packet " + clazz.getSimpleName() + " set to key " + id));
+					packetTable = table;
+				}
+			}
+		}
+		return table;
 	}
 
 	public HashMap<Integer, Class<?>> getRegisteredPackets() {
@@ -495,6 +523,11 @@ public class Server<T> implements Runnable {
 	}
 
 	public void dispatchChannelRead(ServerConnectionHandler<T> connection, Packet packet) {
+		dispatchChannelRead(connection, packet, 0);
+	}
+
+	/** Hands the packet to every listener. {@code plainBytes}: what it had inflated to, for {@link NamedListener#weightOf}. */
+	public void dispatchChannelRead(ServerConnectionHandler<T> connection, Packet packet, int plainBytes) {
 		BiPredicate<Connection<T>, Packet> gate = packetGate;
 		if (gate != null) {
 			boolean admitted;
@@ -510,8 +543,9 @@ public class Server<T> implements Runnable {
 			}
 		}
 		boolean exempt = isFloodExempt(connection);
+		long weight = NamedListener.weightOf(plainBytes);
 		for (NamedListener<T> nl : listeners) {
-			nl.enqueueRead(connection.getConnectionID(), exempt, () -> runRead(nl, connection, packet));
+			nl.enqueueRead(connection.getConnectionID(), exempt, weight, () -> runRead(nl, connection, packet));
 		}
 	}
 
@@ -587,6 +621,13 @@ public class Server<T> implements Runnable {
 		this.floodExemption = exemption;
 	}
 
+	/** As {@link #isFloodExempt(Connection)}, for the connection on this channel. False until it has one. */
+	@SuppressWarnings("unchecked")
+	private boolean isFloodExempt(Channel channel) {
+		ServerConnectionHandler<T> connection = channel.pipeline().get(ServerConnectionHandler.class);
+		return connection != null && isFloodExempt(connection);
+	}
+
 	boolean isFloodExempt(Connection<T> connection) {
 		Predicate<Connection<T>> exemption = floodExemption;
 		if (exemption == null) {
@@ -644,8 +685,9 @@ public class Server<T> implements Runnable {
 
 	/**
 	 * Counts {@code channel} against {@link #MAX_CONNECTIONS_PER_IP} for
-	 * {@code address} ({@link AddressKey}: an IPv6 one counts with its whole /64)
-	 * until it closes. False, with nothing counted, when that address
+	 * {@code address} ({@link AddressKey}: an IPv6 one counts with its whole /64), and
+	 * an IPv6 one's /48 against {@link #MAX_CONNECTIONS_PER_SITE},
+	 * until it closes. False, with nothing counted, when either
 	 * is already full.
 	 *
 	 * Each change is one step of the map's. Looking the count up first and changing it
@@ -654,17 +696,34 @@ public class Server<T> implements Runnable {
 	 */
 	boolean admitPerIp(Channel channel, java.net.InetAddress address) {
 		String ip = address != null ? AddressKey.of(address) : "unknown";
-		boolean[] admitted = { false };
-		connectionsPerIp.compute(ip, (key, open) -> {
-			int count = open == null ? 0 : open;
-			admitted[0] = count < MAX_CONNECTIONS_PER_IP;
-			return admitted[0] ? Integer.valueOf(count + 1) : open;
-		});
-		if (!admitted[0]) {
+		String site = address != null ? AddressKey.siteOf(address) : null;
+		if (!take(ip, MAX_CONNECTIONS_PER_IP)) {
 			return false;
 		}
-		channel.closeFuture().addListener(future -> connectionsPerIp.computeIfPresent(ip, (key, open) -> open > 1 ? Integer.valueOf(open - 1) : null));
+		if (site != null && !take(site, MAX_CONNECTIONS_PER_SITE)) {
+			giveBack(ip);
+			return false;
+		}
+		channel.closeFuture().addListener(future -> {
+			giveBack(ip);
+			if (site != null) giveBack(site);
+		});
 		return true;
+	}
+
+	/** Counts one more connection for {@code key}, unless it has {@code max}. */
+	private boolean take(String key, int max) {
+		boolean[] admitted = { false };
+		connectionsPerIp.compute(key, (k, open) -> {
+			int count = open == null ? 0 : open;
+			admitted[0] = count < max;
+			return admitted[0] ? Integer.valueOf(count + 1) : open;
+		});
+		return admitted[0];
+	}
+
+	private void giveBack(String key) {
+		connectionsPerIp.computeIfPresent(key, (k, open) -> open > 1 ? Integer.valueOf(open - 1) : null);
 	}
 
 	@FunctionalInterface
@@ -773,8 +832,10 @@ public class Server<T> implements Runnable {
 
 					// TLS
 					SslHandler sslHandler = sslCtx.newHandler(ch.alloc());
-					pipeline.addLast(new AnswerCap());
+					AnswerCap answerCap = new AnswerCap(() -> isFloodExempt(ch));
+					pipeline.addLast(answerCap);
 					pipeline.addLast(sslHandler);
+					pipeline.addLast(answerCap.plaintext());
 
 					// Log TLS handshake result with a clear message. Read the address
 					// when it ends: by then a proxied connection's header has named
@@ -819,7 +880,7 @@ public class Server<T> implements Runnable {
 					ServerConnectionHandler<T> connectionHandler = new ServerConnectionHandler<>(getServer(), connectionObject);
 					connectionHandler.setMarshalBufferSize(marshalBufferSize);
 
-					connectionHandler.setClazzes(clazzes);
+					connectionHandler.setPacketTable(packetTable());
 
 					pipeline.addLast(connectionHandler);
 

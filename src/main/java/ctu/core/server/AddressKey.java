@@ -18,11 +18,25 @@ public final class AddressKey {
 		if (b.length != 16) {
 			return "v4:" + address.getHostAddress();
 		}
+		return prefix(b, 8);
+	}
+
+	/**
+	 * The /48 an IPv6 address is in, the largest block one site is normally handed: 65,536 of the
+	 * networks {@link #of} counts by. Null for an IPv4 address, which has no such block.
+	 */
+	public static String siteOf(InetAddress address) {
+		byte[] b = address.getAddress();
+		return b.length == 16 ? prefix(b, 6) : null;
+	}
+
+	/** The first {@code bytes} of an IPv6 address, as the network they name. */
+	private static String prefix(byte[] b, int bytes) {
 		StringBuilder key = new StringBuilder("v6:");
-		for (int i = 0; i < 8; i += 2) {
+		for (int i = 0; i < bytes; i += 2) {
 			if (i > 0) key.append(':');
 			key.append(Integer.toHexString(((b[i] & 0xff) << 8) | (b[i + 1] & 0xff)));
 		}
-		return key.append("::/64").toString();
+		return key.append("::/").append(bytes * 8).toString();
 	}
 }
