@@ -773,6 +773,7 @@ public class Server<T> implements Runnable {
 
 					// TLS
 					SslHandler sslHandler = sslCtx.newHandler(ch.alloc());
+					pipeline.addLast(new AnswerCap());
 					pipeline.addLast(sslHandler);
 
 					// Log TLS handshake result with a clear message. Read the address
